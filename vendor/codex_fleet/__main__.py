@@ -27,22 +27,31 @@ class Parser(argparse.ArgumentParser):
         raise UsageError("invalid arguments, see --help")
 
 
-def parser():
-    cli = Parser(prog="codex-fleet", description="Run independent Codex CLI sessions from a UTF-8 task file.")
+def parser(backend="codex"):
+    is_qoder=backend=="qodercn"
+    cli = Parser(prog="qodercn-fleet" if is_qoder else "codex-fleet",
+        description=("Run independent Qoder CLI CN sessions from UTF-8 tasks." if is_qoder
+                     else "Run independent Codex CLI sessions from a UTF-8 task file."))
+    cli.set_defaults(backend=backend)
     cli.add_argument("--version", action="version", version=__version__)
     common = Parser(add_help=False)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="emit a single JSON document")
     common.add_argument("--state", type=Path, default=argparse.SUPPRESS,
-                        help="private state directory (default .fleet in the current directory)")
-    common.add_argument("--codex-bin", default=argparse.SUPPRESS,
-                        help="trusted Codex binary (default codex on PATH)")
+                        help="private state directory (default .qodercn-fleet for Qoder, .fleet for Codex)")
+    if is_qoder:
+        common.add_argument("--qoder-bin",default=argparse.SUPPRESS,
+                            help="trusted native qoderclicn executable")
+    else:
+        common.add_argument("--codex-bin", default=argparse.SUPPRESS,
+                            help="trusted Codex binary (default codex on PATH)")
     for action in common._actions:
         cli._add_action(action)
     sub = cli.add_subparsers(dest="action", required=True)
     def cmd(name, desc):
         return sub.add_parser(name, parents=[common], help=desc, description=desc)
-    cmd("doctor", "Check executable, CLI version, local login and memory without a model call.")
+    cmd("doctor", "Check the native executable and model catalog without generation." if is_qoder
+        else "Check executable, CLI version, local login and memory without a model call.")
     cmd("list", "List recent batches in this state root.").add_argument("--limit", type=int, default=20)
     for action, desc in (
         ("status","Show the latest snapshot and distinguish queued, running and finished tasks."),
@@ -65,10 +74,21 @@ def parser():
     run.add_argument("--worker-mib",type=int,default=0,
                      help="estimated peak MiB per child, including its tools (0 disables the estimate)")
     run.add_argument("--dry-run",action="store_true",help="validate without launching or writing")
-    run.add_argument("--allow-write",action="store_true",help="permit explicit workspace-write tasks in disjoint roots")
-    run.add_argument("--skip-git-repo-check",action="store_true",help="allow approved non-repository workspaces")
-    run.add_argument("--ephemeral",action="store_true",help="ask Codex not to retain its own session")
-    run.add_argument("--minimal",action="store_true",help="disable plugins, apps and web search for this batch")
+    run.add_argument("--wait-memory-ms",type=int,default=0,
+                     help="wait at most this long when no workers can start (default 0)")
+    run.add_argument("--elastic", action=argparse.BooleanOptionalAction, default=is_qoder,
+                     help="recompute admission as memory changes, up to --jobs (default on for Qoder)")
+    if is_qoder:
+        from .qoder_cn import MODELS,DEFAULT
+        run.add_argument("--model",choices=tuple(MODELS),default=DEFAULT,help="the exact requested model")
+        run.add_argument("--read-files",action="store_true",
+            help="permit only Qoder's Read tool. This does not confine filesystem access to the cwd.")
+        run.set_defaults(allow_write=False,min_free_mib=4096,worker_mib=384,stagger_ms=350)
+    else:
+        run.add_argument("--allow-write",action="store_true",help="permit explicit workspace-write tasks in disjoint roots")
+        run.add_argument("--skip-git-repo-check",action="store_true",help="allow approved non-repository workspaces")
+        run.add_argument("--ephemeral",action="store_true",help="ask Codex not to retain its own session")
+        run.add_argument("--minimal",action="store_true",help="disable plugins, apps and web search for this batch")
     return cli
 
 
@@ -89,7 +109,8 @@ def doctor(binary):
 
 
 def plan(args):
-    if args.jobs < 1 or args.stagger_ms < 0 or args.min_free_mib < 0 or args.worker_mib < 0:
+    if (args.jobs < 1 or args.stagger_ms < 0 or args.min_free_mib < 0 or args.worker_mib < 0
+            or not 0<=getattr(args,"wait_memory_ms",0)<=86_400_000):
         raise UsageError("invalid concurrency, delay or memory budget")
     if args.run_id:
         public_id(args.run_id)
@@ -104,6 +125,12 @@ def plan(args):
     report = {"state":"planned", "jobs":args.jobs, "count":len(tasks),
               "manifest_sha256":hashlib.sha256(raw).hexdigest(),
               "tasks":[{k:v for k,v in t.items() if k!="prompt"} for t in tasks]}
+    if getattr(args,"backend","codex")=="qodercn":
+        scope=lambda t:(t["prompt"].strip(),os.path.normcase(t["cwd"]) if args.read_files else "")
+        if len({scope(t) for t in tasks})!=len(tasks):
+            raise UsageError("duplicate prompts in Qoder tasks")
+        report.update(backend="qodercn",model=args.model,reasoning_requested="max",
+                      access="read" if args.read_files else "prompt")
     if args.min_free_mib or args.worker_mib:
         free = available_mib()
         report.update(available_mib=free, min_free_mib=args.min_free_mib, worker_mib=args.worker_mib,
@@ -116,9 +143,15 @@ def summary(report):
 
 
 def execute(args):
+    is_qoder=getattr(args,"backend","codex")=="qodercn"
+    if is_qoder:
+        from . import qoder_cn
     binary = getattr(args,"codex_bin","codex")
-    root = getattr(args,"state",Path(".fleet")).expanduser().absolute()
+    root = getattr(args,"state",Path(".qodercn-fleet" if is_qoder else ".fleet")).expanduser().absolute()
     if args.action == "doctor":
+        if is_qoder:
+            d=qoder_cn.doctor(getattr(args,"qoder_bin",None))
+            return d, 0 if d["executable"] and d["available_models"] else 3
         d = doctor(binary)
         return d, 0 if d["executable"] and d["login_reported"] else 3
     if root.is_symlink():
@@ -127,7 +160,7 @@ def execute(args):
         tasks,dry = plan(args)
         if args.dry_run:
             return dry,0
-        cli = resolve_cli(binary)
+        cli = qoder_cn.resolve(getattr(args,"qoder_bin",None)) if is_qoder else resolve_cli(binary)
         root.mkdir(mode=0o700,parents=True,exist_ok=True)
         with claim(root / "dispatch.lock") as acquired:
             if not acquired:
@@ -148,6 +181,8 @@ def execute(args):
     if args.action == "status":
         return (report if args.tasks else summary(report)),0
     if args.action == "cancel":
+        if report.get("backend","codex")!=getattr(args,"backend","codex"):
+            raise UsageError("use the matching fleet command to cancel this run")
         if report["state"] != "running":
             return {"run_id":args.run_id,"requested":False,"state":report["state"]},0
         (folder/"cancel").touch(mode=0o600,exist_ok=True)
@@ -168,11 +203,11 @@ def execute(args):
     return result,0
 
 
-def main(argv=None):
+def main(argv=None, *, backend="codex"):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     try:
-        args = parser().parse_args(argv)
+        args = parser(backend).parse_args(argv)
         data,rc = execute(args)
     except KeyboardInterrupt:
         data,rc = {"error":"interrupted"},130
@@ -192,6 +227,10 @@ def main(argv=None):
         print(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False),
               file=sys.stderr if rc==2 else sys.stdout)
     return rc
+
+
+def qoder_main(argv=None):
+    return main(argv,backend="qodercn")
 
 
 if __name__=="__main__":

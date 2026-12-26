@@ -87,6 +87,9 @@ def status(folder):
 
 
 def argv(cli, row, options):
+    if getattr(options,"backend","codex")=="qodercn":
+        from .qoder_cn import argv as qoder_argv
+        return qoder_argv(cli,row,options)
     flags = ["--disable","multi_agent","--disable","multi_agent_v2",
              "-c","approval_policy=never","-C",row["cwd"],"-s",row["sandbox"]]
     if options.minimal:
@@ -127,6 +130,17 @@ async def drain(proc, parser):
         if line.strip():
             parser.feed(line.decode("utf-8"))
     return await proc.wait()
+
+
+async def _diagnostics(proc, parser):
+    """Drain errors concurrently. Keep no raw log or fragments in a receipt."""
+    prefix=bytearray()
+    while True:
+        block=await proc.stderr.read(32768)
+        if not block:
+            parser.note_stderr(bytes(prefix))
+            return
+        prefix.extend(block[:max(0,16384-len(prefix))])
 
 
 async def terminate(proc, job):
@@ -180,6 +194,12 @@ class Coordinator:
         self.capacity = admission_limit(options.jobs, self.initial_free,
                                         options.min_free_mib, self.worker_mib)
         self.min_observed_free = self.initial_free
+        self.provider = getattr(options,"backend","codex")
+        self.wait_seconds = getattr(options,"wait_memory_ms",0)/1000
+        self.wait_start = None
+        self.waiting = False
+        self.elastic = getattr(options,"elastic",False)
+        self.max_capacity = self.capacity
 
     def update(self, key, kind, **details):
         if self.rows[key]["status"] == "running":
@@ -192,13 +212,20 @@ class Coordinator:
 
     def snapshot(self):
         rows = list(self.rows.values())
+        extra = {}
+        if self.provider=="qodercn":
+            extra={"backend":"qodercn","model":self.opts.model,"reasoning_requested":"max",
+                   "access":"read" if self.opts.read_files else "prompt",
+                   "waiting_for_memory":self.waiting}
+        if self.elastic:
+            extra.update(elastic=True,peak_admission_limit=self.max_capacity)
         return {"schema":1,"run_id":self.id, "state":self.state, "limit":self.opts.jobs,
                 "admission_limit":self.capacity, "worker_mib":self.worker_mib,
                 "min_free_mib":self.opts.min_free_mib, "initial_free_mib":self.initial_free,
                 "min_sampled_free_mib":self.min_observed_free,
                 "started_at":self.started_at, "updated_at":time.time(), "peak_running":self.peak,
                 "stop_reason":self.stop, "counts":dict(Counter(r["status"] for r in rows)),
-                "tasks":rows}
+                "tasks":rows,**extra}
 
     def save(self):
         publish(self.folder / "status.json", self.snapshot())
@@ -206,7 +233,7 @@ class Coordinator:
 
     async def work(self, task):
         key = task["id"]
-        proc = job = pending = cancelling = sender = None
+        proc = job = pending = cancelling = sender = errors = None
         result = {"status":"failed", "reason":"launch_failed"}
         deadline = time.monotonic()+task["timeoutMs"]/1000
         try:
@@ -214,15 +241,23 @@ class Coordinator:
                       else {"start_new_session":True})
             if os.name == "nt":
                 job = WindowsJob()
+            if self.provider=="qodercn":
+                from .qoder_cn import Result
+                parser = Result(self.opts.model)
+                params["env"]={**os.environ,"GOMAXPROCS":"1","GOGC":"45","GOMEMLIMIT":"80MiB"}
+            else:
+                parser = EventStream()
             launch = asyncio.create_subprocess_exec(
                 *argv(self.cli, task, self.opts), cwd=task["cwd"],
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=subprocess.DEVNULL, limit=8*1024*1024, **params)
+                stderr=subprocess.PIPE if self.provider=="qodercn" else subprocess.DEVNULL,
+                limit=8*1024*1024, **params)
             proc = await asyncio.wait_for(launch, timeout=max(.001,deadline-time.monotonic()))
             if job:
                 job.attach(proc.pid)
             self.update(key, "running", pid=proc.pid, started_at=time.time())
-            parser = EventStream()
+            if self.provider=="qodercn":
+                errors=asyncio.create_task(_diagnostics(proc,parser))
             sender = asyncio.create_task(feed(proc, task["prompt"]))
             pending = asyncio.create_task(drain(proc, parser))
             cancelling = asyncio.create_task(self.cancel.wait())
@@ -230,6 +265,8 @@ class Coordinator:
                                         return_when=asyncio.FIRST_COMPLETED)
             if pending in done:
                 rc = pending.result()
+                if errors is not None:
+                    await asyncio.wait_for(errors,timeout=max(.001,min(1.,deadline-time.monotonic())))
                 result = parser.finish(rc)
                 result["returncode"] = rc
                 if result["status"] == "completed" and not result["answer"].strip():
@@ -242,11 +279,13 @@ class Coordinator:
                 result.update(status="timeout",reason="deadline")
         except asyncio.TimeoutError:
             result.update(status="timeout",reason="launch_deadline")
+        except UnicodeDecodeError:
+            result.update(reason="invalid_event")
         except (OSError, RuntimeError, ValueError, OverflowError) as exc:
             result.update(reason=type(exc).__name__)
         finally:
             hanging = pending is None or not pending.done() or pending.cancelled() or pending.exception()
-            watchers = [t for t in (cancelling, sender, pending) if t]
+            watchers = [t for t in (cancelling, sender, pending,errors) if t]
             for t in watchers:
                 t.cancel()
             if watchers:
@@ -272,7 +311,7 @@ class Coordinator:
             return await self._run_locked()
 
     async def _run_locked(self):
-        if not self.capacity:
+        if not self.capacity and not self.wait_seconds:
             self.stop = "memory_reserve"
         self.save()
         tick = next_start = time.monotonic()
@@ -297,16 +336,36 @@ class Coordinator:
                     while self.queue:
                         record = self.queue.popleft()
                         self.update(record["id"], "not_started", reason=self.stop)
-                while self.queue and len(self.live)<self.capacity and now>=next_start:
+                while self.queue and len(self.live)<self.opts.jobs and now>=next_start:
+                    if self.live and not self.elastic and len(self.live)>=self.capacity:
+                        break
                     if self.guarded:
                         free = available_mib()
                         if free is not None:
-                            self.min_observed_free = min(self.min_observed_free,free)
-                        if free is None or free < self.opts.min_free_mib+self.worker_mib:
-                            if not self.live:
+                            self.min_observed_free = (free if self.min_observed_free is None else
+                                                      min(self.min_observed_free,free))
+                        # Count starting workers as well as running workers. Do not
+                        # take credit for their RSS: pages may be shared. A low
+                        # sample delays new admissions but never kills active jobs.
+                        if self.elastic or (self.wait_seconds and not self.live):
+                            self.capacity=admission_limit(self.opts.jobs,free,
+                                                          self.opts.min_free_mib,self.worker_mib)
+                            self.max_capacity=max(self.max_capacity,self.capacity)
+                        if (len(self.live)>=self.capacity or free is None
+                                or free < self.opts.min_free_mib+self.worker_mib):
+                            if not self.live and not self.wait_seconds:
                                 self.stop = "memory_reserve"
+                            elif not self.live:
+                                if self.wait_start is None:
+                                    self.wait_start=now
+                                    self.changed=True
+                                self.waiting=True
+                                if now-self.wait_start>=self.wait_seconds:
+                                    self.stop="memory_reserve"
                             break
                     t = self.queue.popleft()
+                    self.wait_start=None
+                    self.waiting=False
                     self.update(t["id"], "starting")
                     self.live[asyncio.create_task(self.work(t))] = t["id"]
                     next_start = now + self.opts.stagger_ms/1000
@@ -321,7 +380,8 @@ class Coordinator:
                         delay = min(delay, max(0, next_start - time.monotonic()))
                     await asyncio.wait(self.live, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
                 elif self.queue and not self.stop:
-                    await asyncio.sleep(.05)
+                    await asyncio.sleep(.4 if self.waiting else .05)
+            self.waiting=False
             self.state = ("cancelled" if self.cancel.is_set() else "completed"
                           if all(r["status"]=="completed" for r in self.rows.values()) else "failed")
             self.save()
