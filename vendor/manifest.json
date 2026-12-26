@@ -1,0 +1,16 @@
+{
+  "repo": "https://github.com/dieWehmut/codex-fleet",
+  "commit": "cfc5b6a0a2a912aa696252f0de6ce8fed841a5a1",
+  "files": {
+    "codex_fleet/__init__.py": "42434ecfa1166589a2340c83de52122dc25b21c490ae6e6ca22138fc5e8018a5",
+    "codex_fleet/__main__.py": "dbe11d65436e26e1bea50504f92284a0a5504a6f3d7a5afe81bfb2f087ca7b46",
+    "codex_fleet/atomic_report.py": "7fd83c466a1ebde46b488da895a800d69aebb5c22404214902eefb1d068d558e",
+    "codex_fleet/engine.py": "a00ab11b53c585733b5aa849f24bb9d6585c3e75137df42ecf0e8230ceb6fcfc",
+    "codex_fleet/fleet_events.py": "cc2a52f1720ab46ea191417aa0e495636cd33283258518d6f633281b83ba7f0f",
+    "codex_fleet/fleet_manifest.py": "a0cc074824b801cccf8b7f622b57a165648b35a47997f68542b83bb0755a5b7c",
+    "codex_fleet/fleet_resources.py": "df2cbb43790883a837c5575586a595742076f098bf1408719e0a58fd005aefc3",
+    "codex_fleet/native_codex.py": "1a451095ec78f0efde2641f6889603cbaec343a5c424f4a75213287350240a5a",
+    "codex_fleet/win_job.py": "2e037273081e74669c12a8d7d8d4be7e10dc4a5d4debfd1ca4c3e27f2b7bcc27",
+    "LICENSE": "965ebe353c29b5a7812fe4034a27e6a557348130658ccfd3c5a680ead935a6cd"
+  }
+}
