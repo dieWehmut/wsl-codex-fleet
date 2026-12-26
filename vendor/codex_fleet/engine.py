@@ -17,7 +17,7 @@ import time
 
 from .atomic_report import publish
 from .fleet_events import EventStream
-from .fleet_resources import available_mib
+from .fleet_resources import admission_limit, available_mib
 from .win_job import WindowsJob
 
 
@@ -174,6 +174,12 @@ class Coordinator:
         self.state = "running"
         self.changed = True
         self.active = 0
+        self.worker_mib = getattr(options, "worker_mib", 0)
+        self.guarded = bool(self.worker_mib or options.min_free_mib)
+        self.initial_free = available_mib() if self.guarded else None
+        self.capacity = admission_limit(options.jobs, self.initial_free,
+                                        options.min_free_mib, self.worker_mib)
+        self.min_observed_free = self.initial_free
 
     def update(self, key, kind, **details):
         if self.rows[key]["status"] == "running":
@@ -187,6 +193,9 @@ class Coordinator:
     def snapshot(self):
         rows = list(self.rows.values())
         return {"schema":1,"run_id":self.id, "state":self.state, "limit":self.opts.jobs,
+                "admission_limit":self.capacity, "worker_mib":self.worker_mib,
+                "min_free_mib":self.opts.min_free_mib, "initial_free_mib":self.initial_free,
+                "min_sampled_free_mib":self.min_observed_free,
                 "started_at":self.started_at, "updated_at":time.time(), "peak_running":self.peak,
                 "stop_reason":self.stop, "counts":dict(Counter(r["status"] for r in rows)),
                 "tasks":rows}
@@ -263,6 +272,8 @@ class Coordinator:
             return await self._run_locked()
 
     async def _run_locked(self):
+        if not self.capacity:
+            self.stop = "memory_reserve"
         self.save()
         tick = next_start = time.monotonic()
         print_id = self.opts.announce
@@ -286,10 +297,12 @@ class Coordinator:
                     while self.queue:
                         record = self.queue.popleft()
                         self.update(record["id"], "not_started", reason=self.stop)
-                while self.queue and len(self.live)<self.opts.jobs and now>=next_start:
-                    if self.opts.min_free_mib:
+                while self.queue and len(self.live)<self.capacity and now>=next_start:
+                    if self.guarded:
                         free = available_mib()
-                        if free is None or free < self.opts.min_free_mib:
+                        if free is not None:
+                            self.min_observed_free = min(self.min_observed_free,free)
+                        if free is None or free < self.opts.min_free_mib+self.worker_mib:
                             if not self.live:
                                 self.stop = "memory_reserve"
                             break
@@ -297,14 +310,14 @@ class Coordinator:
                     self.update(t["id"], "starting")
                     self.live[asyncio.create_task(self.work(t))] = t["id"]
                     next_start = now + self.opts.stagger_ms/1000
-                    if self.opts.min_free_mib:
+                    if self.guarded:
                         next_start = max(next_start, now+0.1)
                 if (self.changed and now>=tick) or now-tick>2:
                     self.save()
                     tick = now+0.12
                 if self.live:
                     delay = .06
-                    if self.queue and len(self.live) < self.opts.jobs and next_start > now:
+                    if self.queue and len(self.live) < self.capacity and next_start > now:
                         delay = min(delay, max(0, next_start - time.monotonic()))
                     await asyncio.wait(self.live, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
                 elif self.queue and not self.stop:

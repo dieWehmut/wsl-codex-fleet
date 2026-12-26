@@ -66,6 +66,10 @@ class BridgeTests(unittest.TestCase):
             data=json.dumps([{"name":"first","cwd":str(ROOT),"prompt":original}],
                             ensure_ascii=False).encode()
             self.assertEqual(invoke(*common,"run","-","--dry-run",stdin=data)["count"],1)
+            limited=invoke(*common,"run","-","--worker-mib","999999999",
+                           "--min-free-mib","512","--dry-run",stdin=data)
+            self.assertEqual(limited["admission_limit"],0)
+            self.assertEqual(limited["min_free_mib"],512)
             r=invoke(*common,"--codex-bin",fake,"run","-","--run-id","batch",stdin=data)
             self.assertEqual(r["counts"],{"completed":1})
             result=invoke(*common,"read","batch","first")

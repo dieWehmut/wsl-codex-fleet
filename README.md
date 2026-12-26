@@ -40,10 +40,12 @@ wsl-codex-fleet --distro Ubuntu-22.04 --json cancel audit01
 写任务必须另加 `--allow-write`，并使用预先建立的互不重叠的独立目录。程序不会切换分支、清理目录或自行重试。运行前确认每条任务的权限、费用和产出范围。
 
 ```powershell
-python -B .\bridge.py --json run tasks.json --jobs 16 --min-free-mib 4096 --stagger-ms 150 --ephemeral --allow-write --dry-run
+python -B .\bridge.py --json run tasks.json --jobs 16 --min-free-mib 4096 --worker-mib 512 --stagger-ms 150 --ephemeral --allow-write --dry-run
 ```
 
 去掉 `--dry-run` 才派发。并发上限可显式设定，默认 4。`--min-free-mib` 读取 WSL 内存，不反映 Windows 主机全部压力。请同时检查主机剩余内存。每个状态根目录只允许一个在运行的批次。跨根、跨发行版和跨机的任务需要调用方统一去重。进程计数包含正在等待服务响应的进程，不能用来证明服务端并行推理数量。
+
+在小批次中估测一个完整进程及其工具的内存峰值，再用 `--worker-mib` 填写留有余量的估计值。预检会给出 `admission_limit`。例如 WSL 可用 8192 MiB、保留 4096 MiB、每项 512 MiB，则同时最多 8 个。启动中的进程也会占用名额，每次补派前都会重新检查可用内存。这项预算无法约束子进程实际内存增长。预检与正式运行之间若资源发生变化，以运行时读数为准。
 
 ## WSL 内直接使用
 

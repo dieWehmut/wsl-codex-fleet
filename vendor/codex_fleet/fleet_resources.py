@@ -10,6 +10,21 @@ _CGROUP_MAX_PATH = "/sys/fs/cgroup/memory.max"
 _CGROUP_CURRENT_PATH = "/sys/fs/cgroup/memory.current"
 
 
+def admission_limit(jobs: int, free: int | None, reserve: int, worker: int) -> int:
+    """Bound simultaneous launches before newly forked processes grow.
+
+    Each live child occupies one slot until it is reaped. This is a planning
+    estimate, not an OS-enforced per-process limit.
+    """
+    if any(type(x) is not int or x < 0 for x in (jobs, reserve, worker)) or not jobs:
+        raise ValueError("invalid admission parameters")
+    if not worker and not reserve:
+        return jobs
+    if type(free) is not int or free < reserve:
+        return 0
+    return min(jobs, (free - reserve) // worker) if worker else jobs
+
+
 class _MEMORYSTATUSEX(ctypes.Structure):
     _fields_ = [
         ("dwLength", ctypes.c_uint32),

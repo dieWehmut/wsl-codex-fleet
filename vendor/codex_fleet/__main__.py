@@ -13,7 +13,7 @@ import sys
 from . import __version__
 from .engine import Coordinator, claim, directory, public_id, read_json, status
 from .fleet_manifest import parse_manifest
-from .fleet_resources import available_mib
+from .fleet_resources import admission_limit, available_mib
 from .native_codex import resolve_cli
 
 
@@ -62,6 +62,8 @@ def parser():
     run.add_argument("--timeout-ms",type=int,default=600000,help="default per-task time limit")
     run.add_argument("--stagger-ms",type=int,default=30,help="minimum spacing between dispatches")
     run.add_argument("--min-free-mib",type=int,default=0,help="pause admission below this reserve")
+    run.add_argument("--worker-mib",type=int,default=0,
+                     help="estimated peak MiB per child, including its tools (0 disables the estimate)")
     run.add_argument("--dry-run",action="store_true",help="validate without launching or writing")
     run.add_argument("--allow-write",action="store_true",help="permit explicit workspace-write tasks in disjoint roots")
     run.add_argument("--skip-git-repo-check",action="store_true",help="allow approved non-repository workspaces")
@@ -87,8 +89,8 @@ def doctor(binary):
 
 
 def plan(args):
-    if args.jobs < 1 or args.stagger_ms < 0 or args.min_free_mib < 0:
-        raise UsageError("invalid concurrency, delay or memory floor")
+    if args.jobs < 1 or args.stagger_ms < 0 or args.min_free_mib < 0 or args.worker_mib < 0:
+        raise UsageError("invalid concurrency, delay or memory budget")
     if args.run_id:
         public_id(args.run_id)
     if args.file == "-":
@@ -102,6 +104,10 @@ def plan(args):
     report = {"state":"planned", "jobs":args.jobs, "count":len(tasks),
               "manifest_sha256":hashlib.sha256(raw).hexdigest(),
               "tasks":[{k:v for k,v in t.items() if k!="prompt"} for t in tasks]}
+    if args.min_free_mib or args.worker_mib:
+        free = available_mib()
+        report.update(available_mib=free, min_free_mib=args.min_free_mib, worker_mib=args.worker_mib,
+                      admission_limit=admission_limit(args.jobs,free,args.min_free_mib,args.worker_mib))
     return tasks,report
 
 
