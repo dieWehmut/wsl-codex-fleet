@@ -49,6 +49,10 @@ python -B .\bridge.py --json run tasks.json --jobs 16 --min-free-mib 4096 --work
 
 ## WSL 内直接使用
 
+此版本内置 [codex-fleet 0.3.0 的固定提交](https://github.com/dieWehmut/codex-fleet/tree/98087071ff0001bf62558de054077fdd4e221bd9)。可给 `run` 加 `--elastic --wait-memory-ms 900000`，让内存恢复后继续补位。并发上限由 `--jobs`、当前可用内存与每个任务的保守预算共同确定。WSL 里看到的可用量可能大于 Windows 宿主机余量，同时启用两边的舰队时需为彼此留出预算。
+
+在原生 Windows 上派发 Qoder CLI CN 工作，使用同一仓库提供的 [qodercn-fleet](https://github.com/dieWehmut/codex-fleet/blob/main/QODER-CN.md)。这条 WSL 入口仍只调用 Linux Codex。两个入口共享清单基础字段，使用独立的默认状态目录。
+
 ```bash
 ./wsl-codex-fleet --json doctor
 ./wsl-codex-fleet --json run examples/read-only.json --dry-run
