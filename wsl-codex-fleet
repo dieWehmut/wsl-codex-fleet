@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from bridge import entry
+
+raise SystemExit(entry())

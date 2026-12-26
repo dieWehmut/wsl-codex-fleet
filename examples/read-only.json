@@ -1,0 +1,4 @@
+[
+  {"id":"api","prompt":"Read the public entry points. List the CLI arguments and one compatibility risk. Do not modify files."},
+  {"id":"tests","prompt":"Inspect the regression tests. Identify one untested boundary. Do not modify files."}
+]
